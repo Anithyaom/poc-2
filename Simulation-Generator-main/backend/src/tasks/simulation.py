@@ -13,10 +13,12 @@ import logging
 import uuid
 
 from src.job.models import GenerationJob, JobStatus
+from src.job.usage import save_usage
 from src.lab.models import Lab, LabStatus
 from src.llm.client import LLMOutputError, structured_completion
 from src.llm.prompts import SIM_CORE_CONTRACT, sim_core_user_prompt
 from src.llm.schemas import CORE_SCHEMA, CoreOutput, Manifest, Plan, manifest_from_plan
+from src.llm.usage import UsageLog
 from src.plan.models import PlanVersion
 from src.simulation.models import MAIN_COMPONENT, Simulation
 from src.simulation.styles import inject_tokens
@@ -27,7 +29,9 @@ from src.worker import app
 logger = logging.getLogger(__name__)
 
 
-def _generate_core(*, plan: Plan, manifest: Manifest) -> tuple[str, dict]:
+def _generate_core(
+    *, plan: Plan, manifest: Manifest, usage_log: UsageLog | None = None
+) -> tuple[str, dict]:
     """One attempt, then one retry — but the retry is told exactly what failed.
 
     This is the difference between a grounded loop and self-critique: the model
@@ -47,11 +51,14 @@ def _generate_core(*, plan: Plan, manifest: Manifest) -> tuple[str, dict]:
         # is the artifact a teacher and students actually see, so it gets the
         # stronger model.
         provider="openai",
+        usage_log=usage_log,
     )
     problems = validate_core(core.core_html, manifest)
     if not problems:
         return core.core_html, raw
 
+    if usage_log is not None:
+        usage_log.mark_last_rejected()
     logger.warning("Core rejected by the gate, retrying once: %s", problems)
     core, raw = structured_completion(
         system=SIM_CORE_CONTRACT,
@@ -64,9 +71,12 @@ def _generate_core(*, plan: Plan, manifest: Manifest) -> tuple[str, dict]:
         schema_name="simulation_core",
         model_cls=CoreOutput,
         provider="openai",
+        usage_log=usage_log,
     )
     remaining = validate_core(core.core_html, manifest)
     if remaining:
+        if usage_log is not None:
+            usage_log.mark_last_rejected()
         raise LLMOutputError(
             "The generated simulation did not meet the contract: " + " ".join(remaining),
             raw=core.core_html,
@@ -75,6 +85,14 @@ def _generate_core(*, plan: Plan, manifest: Manifest) -> tuple[str, dict]:
 
 
 async def _run(job_id: str) -> str:
+    usage_log = UsageLog()
+    try:
+        return await _run_logged(job_id, usage_log)
+    finally:
+        await save_usage(uuid.UUID(job_id), usage_log)
+
+
+async def _run_logged(job_id: str, usage_log: UsageLog) -> str:
     job = await GenerationJob.get(id=uuid.UUID(job_id))
     job.status = JobStatus.RUNNING
     await job.save()
@@ -88,7 +106,7 @@ async def _run(job_id: str) -> str:
         # between the two a revision could have re-pointed active_plan_id.
         plan = Plan(**plan_version.plan_json)
         manifest = manifest_from_plan(plan)
-        core_html, raw = _generate_core(plan=plan, manifest=manifest)
+        core_html, raw = _generate_core(plan=plan, manifest=manifest, usage_log=usage_log)
     except LLMOutputError as exc:
         job.status = JobStatus.FAILED
         job.error = str(exc)[:4000]

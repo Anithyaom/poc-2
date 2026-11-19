@@ -9,11 +9,13 @@ import logging
 import uuid
 
 from src.job.models import GenerationJob, JobStatus
+from src.job.usage import save_usage
 from src.lab.models import Lab, LabStatus
 from src.llm.client import LLMOutputError, structured_completion
 from src.llm.coherence import check_coherence
 from src.llm.prompts import PLAN_SYSTEM_PROMPT, plan_revision_user_prompt, plan_user_prompt
 from src.llm.schemas import PLAN_SCHEMA, Plan
+from src.llm.usage import UsageLog
 from src.plan.models import PlanDecision, PlanVersion
 from src.tasks.base import run_async
 from src.worker import app
@@ -21,7 +23,7 @@ from src.worker import app
 logger = logging.getLogger(__name__)
 
 
-def _complete(user: str) -> tuple[Plan, dict]:
+def _complete(user: str, usage_log: UsageLog | None) -> tuple[Plan, dict]:
     return structured_completion(
         system=PLAN_SYSTEM_PROMPT,
         user=user,
@@ -32,10 +34,13 @@ def _complete(user: str) -> tuple[Plan, dict]:
         # call (draft + every revision), so drafts run locally instead of
         # spending OpenAI budget on each retry.
         provider="ollama",
+        usage_log=usage_log,
     )
 
 
-def _with_retry(*, user: str, retry_note: str) -> tuple[Plan, dict]:
+def _with_retry(
+    *, user: str, retry_note: str, usage_log: UsageLog | None = None
+) -> tuple[Plan, dict]:
     """One attempt, then one retry — spec §3's reliability rule.
 
     Two independent things can reject an attempt: the schema, and the coherence
@@ -45,19 +50,23 @@ def _with_retry(*, user: str, retry_note: str) -> tuple[Plan, dict]:
     a plan whose rules do not match its own controls is just as unusable.
     """
     try:
-        plan, raw = _complete(user)
+        plan, raw = _complete(user, usage_log)
         problems = check_coherence(plan)
         if not problems:
             return plan, raw
+        if usage_log is not None:
+            usage_log.mark_last_rejected()
         logger.warning("Plan is incoherent, retrying once: %s", problems)
         rejection = "The previous attempt contradicted itself:\n" + _bullets(problems)
     except LLMOutputError as first:
         logger.warning("Plan failed validation, retrying once: %s", first)
         rejection = f"The previous attempt was rejected by validation. {retry_note}"
 
-    plan, raw = _complete(f"{user}\n\n{rejection}")
+    plan, raw = _complete(f"{user}\n\n{rejection}", usage_log)
     problems = check_coherence(plan)
     if problems:
+        if usage_log is not None:
+            usage_log.mark_last_rejected()
         raise LLMOutputError(
             "This blueprint contradicts itself, so it was not saved.\n\n" + _bullets(problems)
         )
@@ -68,8 +77,16 @@ def _bullets(problems: list[str]) -> str:
     return "\n".join(f"- {problem}" for problem in problems)
 
 
-def _generate(*, description: str, audience: str, course_title: str, course_subject: str):
+def _generate(
+    *,
+    description: str,
+    audience: str,
+    course_title: str,
+    course_subject: str,
+    usage_log: UsageLog | None = None,
+):
     return _with_retry(
+        usage_log=usage_log,
         user=plan_user_prompt(
             description=description,
             audience=audience,
@@ -83,8 +100,17 @@ def _generate(*, description: str, audience: str, course_title: str, course_subj
     )
 
 
-def _revise(*, plan: dict, feedback: str, audience: str, course_title: str, course_subject: str):
+def _revise(
+    *,
+    plan: dict,
+    feedback: str,
+    audience: str,
+    course_title: str,
+    course_subject: str,
+    usage_log: UsageLog | None = None,
+):
     return _with_retry(
+        usage_log=usage_log,
         user=plan_revision_user_prompt(
             plan=plan,
             feedback=feedback,
@@ -101,6 +127,14 @@ def _revise(*, plan: dict, feedback: str, audience: str, course_title: str, cour
 
 
 async def _run_revision(job_id: str, feedback: str) -> str:
+    usage_log = UsageLog()
+    try:
+        return await _run_revision_logged(job_id, feedback, usage_log)
+    finally:
+        await save_usage(uuid.UUID(job_id), usage_log)
+
+
+async def _run_revision_logged(job_id: str, feedback: str, usage_log: UsageLog) -> str:
     job = await GenerationJob.get(id=uuid.UUID(job_id))
     job.status = JobStatus.RUNNING
     await job.save()
@@ -116,6 +150,7 @@ async def _run_revision(job_id: str, feedback: str) -> str:
             audience=lab.audience,
             course_title=course.title,
             course_subject=course.subject,
+            usage_log=usage_log,
         )
     except LLMOutputError as exc:
         job.status = JobStatus.FAILED
@@ -154,6 +189,14 @@ async def _run_revision(job_id: str, feedback: str) -> str:
 
 
 async def _run(job_id: str) -> str:
+    usage_log = UsageLog()
+    try:
+        return await _run_logged(job_id, usage_log)
+    finally:
+        await save_usage(uuid.UUID(job_id), usage_log)
+
+
+async def _run_logged(job_id: str, usage_log: UsageLog) -> str:
     job = await GenerationJob.get(id=uuid.UUID(job_id))
     job.status = JobStatus.RUNNING
     await job.save()
@@ -167,6 +210,7 @@ async def _run(job_id: str) -> str:
             audience=lab.audience,
             course_title=course.title,
             course_subject=course.subject,
+            usage_log=usage_log,
         )
     except LLMOutputError as exc:
         job.status = JobStatus.FAILED

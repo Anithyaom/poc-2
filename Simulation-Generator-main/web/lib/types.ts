@@ -153,10 +153,24 @@ export interface Lab {
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed';
 
+export interface UsageSummary {
+  calls: number;
+  retries: number;
+  prompt_tokens: number;
+  cached_prompt_tokens: number;
+  completion_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+  models: string[];
+}
+
 export interface Job {
   id: string;
   job_type: string;
   status: JobStatus;
   artifact_id: string | null;
   error: string | null;
+  // Null until the job finishes and its model calls are written.
+  usage: UsageSummary | null;
 }

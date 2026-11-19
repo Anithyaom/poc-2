@@ -50,3 +50,41 @@ class GenerationJob(Model):
 
     def __str__(self) -> str:
         return f"{self.job_type}:{self.id} [{self.status}]"
+
+
+class LLMCall(Model):
+    """One billed model call made on behalf of a job — append-only.
+
+    A job can make several: the first attempt, the one retry, and (in a later
+    comparison run) one per model. Failed calls are rows too, because they cost
+    tokens. Token columns are nullable: Ollama does not report cached or
+    reasoning tokens, and a call that errored before a response has none at all.
+    """
+
+    id = fields.UUIDField(primary_key=True)
+    job = fields.ForeignKeyField(
+        "models.GenerationJob", related_name="llm_calls", on_delete=fields.CASCADE
+    )
+    # The structured-output schema name: "plan", "simulation_core", ...
+    purpose = fields.CharField(max_length=64)
+    provider = fields.CharField(max_length=32)
+    model = fields.CharField(max_length=128)
+    attempt = fields.IntField()
+    outcome = fields.CharField(max_length=32)
+    finish_reason = fields.CharField(max_length=32, null=True)
+
+    prompt_tokens = fields.IntField(null=True)
+    cached_prompt_tokens = fields.IntField(null=True)
+    completion_tokens = fields.IntField(null=True)
+    reasoning_tokens = fields.IntField(null=True)
+    total_tokens = fields.IntField(null=True)
+    latency_ms = fields.IntField()
+
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "llm_calls"
+        ordering = ["created_at"]
+
+    def __str__(self) -> str:
+        return f"{self.purpose}#{self.attempt} {self.model} [{self.outcome}]"

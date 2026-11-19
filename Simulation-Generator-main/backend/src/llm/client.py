@@ -12,12 +12,14 @@ Pydantic model before anything is persisted (spec §6).
 
 import json
 import logging
+import time
 from typing import Any, Literal
 
 from openai import OpenAI
 from pydantic import BaseModel, ValidationError
 
 from src.config.settings import settings
+from src.llm.usage import CallOutcome, CallUsage, UsageLog, token_counts
 
 logger = logging.getLogger(__name__)
 
@@ -102,44 +104,94 @@ def structured_completion[T: BaseModel](
     model_cls: type[T],
     provider: Provider = "openai",
     max_output_tokens: int | None = None,
+    usage_log: UsageLog | None = None,
 ) -> tuple[T, dict[str, Any]]:
-    """One structured-output call. Returns (validated model, raw parsed JSON)."""
-    resp = get_client(provider).chat.completions.create(
-        model=_model_for(provider),
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        response_format={
-            "type": "json_schema",
-            "json_schema": {"name": schema_name, "strict": True, "schema": schema},
-        },
-        max_completion_tokens=max_output_tokens or _max_tokens_for(provider),
-    )
+    """One structured-output call. Returns (validated model, raw parsed JSON).
+
+    If `usage_log` is given, one `CallUsage` is appended for this call whatever
+    happens — a call that fails validation was still billed.
+    """
+    model = _model_for(provider)
+    record: CallUsage | None = None
+    if usage_log is not None:
+        record = usage_log.add(
+            CallUsage(
+                purpose=schema_name,
+                provider=provider,
+                model=model,
+                attempt=usage_log.next_attempt(schema_name),
+                latency_ms=0,
+            )
+        )
+
+    def _fail(outcome: CallOutcome, exc: LLMOutputError) -> LLMOutputError:
+        if record is not None:
+            record.outcome = outcome
+        return exc
+
+    started = time.monotonic()
+    try:
+        resp = get_client(provider).chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": schema_name, "strict": True, "schema": schema},
+            },
+            max_completion_tokens=max_output_tokens or _max_tokens_for(provider),
+        )
+    except Exception:
+        if record is not None:
+            record.latency_ms = round((time.monotonic() - started) * 1000)
+            record.outcome = CallOutcome.API_ERROR
+        raise
 
     choice = resp.choices[0]
     content = choice.message.content
 
+    if record is not None:
+        record.latency_ms = round((time.monotonic() - started) * 1000)
+        record.finish_reason = choice.finish_reason
+        # The id the server actually ran, which can be a dated snapshot of an alias.
+        record.model = getattr(resp, "model", None) or model
+        for key, value in token_counts(getattr(resp, "usage", None)).items():
+            setattr(record, key, value)
+
     if choice.finish_reason == "length":
-        raise LLMOutputError(
-            "Model hit the output token ceiling before finishing; raise "
-            f"{'OPENAI' if provider == 'openai' else 'OLLAMA'}_MAX_OUTPUT_TOKENS.",
-            raw=content,
+        raise _fail(
+            CallOutcome.TRUNCATED,
+            LLMOutputError(
+                "Model hit the output token ceiling before finishing; raise "
+                f"{'OPENAI' if provider == 'openai' else 'OLLAMA'}_MAX_OUTPUT_TOKENS.",
+                raw=content,
+            ),
         )
     if not content:
-        raise LLMOutputError(
-            f"Model returned empty content (finish_reason={choice.finish_reason}).",
-            raw=None,
+        raise _fail(
+            CallOutcome.EMPTY,
+            LLMOutputError(
+                f"Model returned empty content (finish_reason={choice.finish_reason}).",
+                raw=None,
+            ),
         )
 
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError as exc:
-        raise LLMOutputError(f"Response was not valid JSON: {exc}", raw=content) from exc
+        raise _fail(
+            CallOutcome.INVALID_JSON,
+            LLMOutputError(f"Response was not valid JSON: {exc}", raw=content),
+        ) from exc
 
     try:
         validated = model_cls.model_validate(parsed)
     except ValidationError as exc:
-        raise LLMOutputError(f"Response failed schema validation: {exc}", raw=content) from exc
+        raise _fail(
+            CallOutcome.SCHEMA_ERROR,
+            LLMOutputError(f"Response failed schema validation: {exc}", raw=content),
+        ) from exc
 
     return validated, parsed
